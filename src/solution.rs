@@ -9,8 +9,6 @@ use crate::engine::Pool;
 
 // my job manager!! first come first served, like the line at the store.
 // whoever came first goes first and nobody cuts. thats the fairest so its the best
-// served. but the next job is picked so the budget stays full: keep 1 or 2 Cpu jobs
-// running (picked from how much work of each kind is waiting) and fill the rest with Io
 #[derive(Default)]
 pub(crate) struct Solution {
     q: VecDeque<WaitingTask>,

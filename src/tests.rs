@@ -268,6 +268,282 @@ fn burst() {
     assert!(r.counters.peak_cpu <= 100);
 }
 
+/// Largest number of jobs whose recorded [start, finish) intervals overlap.
+fn max_overlap(records: &[TaskRecord], weight: impl Fn(&TaskRecord) -> u32) -> u32 {
+    let mut events = Vec::new();
+    for record in records {
+        events.push((record.start, 1_i64, weight(record) as i64));
+        events.push((record.finish, 0_i64, -(weight(record) as i64)));
+    }
+    // At equal times, process finishes (0) before starts (1).
+    events.sort_by_key(|&(time, order, _)| (time, order));
+    let (mut current, mut peak) = (0_i64, 0_i64);
+    for (_, _, delta) in events {
+        current += delta;
+        peak = peak.max(current);
+    }
+    peak as u32
+}
+
+fn job(id: u32, kind: TaskKind, duration_ms: u64) -> Task {
+    let cpu_cost = match kind {
+        TaskKind::Io => 10,
+        TaskKind::Cpu => 35,
+    };
+    Task {
+        id,
+        kind,
+        duration_ms,
+        cpu_cost,
+    }
+}
+
+fn waiting(task: Task, arrived_ms: u64) -> WaitingTask {
+    WaitingTask {
+        task,
+        arrived_at: Duration::from_millis(arrived_ms),
+    }
+}
+
+/// Complaint 1: "it feels like only 1 worker is running". Eight cheap jobs
+/// that all fit at once must run side by side, not one after another.
+#[test]
+fn eight_workers_run_jobs_in_parallel() {
+    let mut queue = VecDeque::new();
+    for id in 1..=8 {
+        queue.push_back(job(id, TaskKind::Io, 150));
+    }
+    let result = run_tasks(queue, Duration::ZERO);
+    assert_eq!(result.counters.completed, 8);
+    let overlap = max_overlap(&result.tasks, |_| 1);
+    assert!(overlap >= 4, "at most {overlap} jobs ever ran at once");
+    // Serial execution would take 8 x 150 ms = 1.2 s.
+    assert!(
+        result.makespan() < Duration::from_millis(700),
+        "makespan {:?}",
+        result.makespan()
+    );
+}
+
+/// Complaint 2: "the budget goes over 100 when lots of jobs show up". A burst
+/// of expensive jobs may never reserve, or execute, more than the budget.
+#[test]
+fn budget_never_exceeds_limit_during_a_burst() {
+    let mut queue = VecDeque::new();
+    for id in 1..=12 {
+        queue.push_back(job(id, TaskKind::Cpu, 40));
+    }
+    for id in 13..=30 {
+        queue.push_back(job(id, TaskKind::Io, 40));
+    }
+    let result = run_tasks(queue, Duration::ZERO);
+    assert_eq!(result.counters.completed, 30);
+    assert!(
+        result.counters.peak_cpu <= CPU_BUDGET,
+        "peak budget {}",
+        result.counters.peak_cpu
+    );
+    assert!(result.counters.peak_workers <= NUM_WORKERS);
+    let executing_cost = max_overlap(&result.tasks, |record| record.cpu_cost);
+    assert!(
+        executing_cost <= CPU_BUDGET,
+        "jobs costing {executing_cost} executed at the same time"
+    );
+    for sample in &result.samples {
+        assert!(sample.counters.cpu_reserved <= CPU_BUDGET);
+    }
+    assert_eq!(result.counters.cpu_reserved, 0);
+}
+
+#[test]
+fn dispatch_reserves_slot_and_budget_before_start() {
+    let mut counters = Counters::default();
+    let task = job(1, TaskKind::Cpu, 10);
+    Solution::on_dispatch(&mut counters, &task);
+    assert_eq!(counters.dispatched, 1);
+    assert_eq!(counters.workers_reserved, 1);
+    assert_eq!(counters.cpu_reserved, 35);
+    let free = Solution::free_cap(&counters);
+    assert_eq!(
+        (free.slots, free.budget),
+        (NUM_WORKERS - 1, CPU_BUDGET - 35)
+    );
+    Solution::on_start(&mut counters, &task);
+    assert_eq!(counters.started, 1);
+    assert_eq!(counters.cpu_reserved, 35, "start must not reserve again");
+    assert_eq!(counters.peak_cpu, 35);
+}
+
+/// Complaint 3: "jobs stop running if there's a quiet pause". Jobs arriving
+/// after everything so far has finished must still run.
+#[test]
+fn jobs_after_a_quiet_pause_still_run() {
+    let arrival_times = [0, 5, 250, 255, 500]
+        .into_iter()
+        .map(Duration::from_millis)
+        .collect();
+    let mut queue = VecDeque::new();
+    for id in 1..=5 {
+        queue.push_back(job(id, TaskKind::Io, 20));
+    }
+    let result = run_tasks_at(queue, arrival_times);
+    assert_eq!(result.counters.completed, 5);
+    assert_eq!(result.tasks.len(), 5);
+    assert!(result.tasks[4].start >= Duration::from_millis(500));
+}
+
+/// The manager stops only when arrivals are closed and nothing waits.
+#[test]
+fn should_stop_requires_closed_arrivals() {
+    let idle = Counters {
+        arrived: 3,
+        dispatched: 3,
+        started: 3,
+        completed: 3,
+        ..Counters::default()
+    };
+    assert!(!Solution::should_stop(&idle, true, false));
+    assert!(!Solution::should_stop(&idle, false, true));
+    assert!(Solution::should_stop(&idle, true, true));
+    assert!(Solution::should_stop(&Counters::default(), true, true));
+}
+
+// --- Dispatch policy -------------------------------------------------------
+
+/// Free capacity while `cpu` Cpu jobs and `io` Io jobs are reserved.
+fn free_with(cpu: u32, io: u32) -> Capacity {
+    Capacity {
+        slots: NUM_WORKERS - (cpu + io) as usize,
+        budget: CPU_BUDGET - 35 * cpu - 10 * io,
+    }
+}
+
+/// FIFO stalls behind a Cpu job that does not fit; the policy keeps the
+/// budget busy with an Io job that fits instead.
+#[test]
+fn policy_does_not_block_behind_a_cpu_job_that_does_not_fit() {
+    let mut policy = Solution::default();
+    let mut baseline = Baseline::default();
+    // Plenty of Io work, so the target is one running Cpu job.
+    let jobs = || {
+        let mut v = vec![waiting(job(1, TaskKind::Cpu, 100), 0)];
+        v.extend((2..=12).map(|id| waiting(job(id, TaskKind::Io, 100), 0)));
+        v
+    };
+    jobs().into_iter().for_each(|j| policy.push(j));
+    jobs().into_iter().for_each(|j| baseline.push(j));
+    // 1 Cpu + 4 Io running: 25 units free, the Cpu job at the front needs 35.
+    let free = free_with(1, 4);
+    assert!(baseline.pop(free, Duration::ZERO).is_none());
+    let picked = policy.pop(free, Duration::ZERO).expect("an Io job fits");
+    assert_eq!(picked.task.kind, TaskKind::Io);
+    assert_eq!(picked.task.id, 2, "oldest Io job first");
+    assert_eq!(policy.len(), 11);
+}
+
+
+#[test]
+fn policy_holds_budget_for_waiting_cpu_jobs() {
+    let mut policy = Solution::default();
+    for id in 1..=4 {
+        policy.push(waiting(job(id, TaskKind::Cpu, 500), 0));
+    }
+    policy.push(waiting(job(5, TaskKind::Io, 50), 0));
+    assert!(policy.pop(free_with(1, 4), Duration::ZERO).is_none());
+    let picked = policy.pop(free_with(1, 3), Duration::ZERO).unwrap();
+    assert_eq!((picked.task.kind, picked.task.id), (TaskKind::Cpu, 1));
+    assert!(policy.pop(free_with(2, 3), Duration::ZERO).is_none());
+    let picked = policy.pop(free_with(2, 2), Duration::ZERO).unwrap();
+    assert_eq!(picked.task.id, 5);
+}
+
+/// Randomized check against a model of the manager: every returned job fits,
+/// jobs of one kind leave in arrival order, `len` stays exact, the policy
+/// never stalls with nothing running, and every job is dispatched.
+#[test]
+fn policy_fits_keeps_kind_order_and_never_stalls() {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    let mut rng = StdRng::seed_from_u64(2026);
+    for _round in 0..200 {
+        let mut policy = Solution::default();
+        let total = rng.random_range(1..=60);
+        let mut running: Vec<Task> = Vec::new();
+        let (mut pushed, mut done) = (0, 0);
+        let (mut last_cpu, mut last_io) = (0, 0);
+        while done < total {
+            match rng.random_range(0..3) {
+                0 if pushed < total => {
+                    pushed += 1;
+                    let kind = if rng.random_bool(0.7) {
+                        TaskKind::Io
+                    } else {
+                        TaskKind::Cpu
+                    };
+                    let duration = rng.random_range(1..=1000);
+                    policy.push(waiting(job(pushed, kind, duration), 0));
+                }
+                1 if !running.is_empty() => {
+                    running.swap_remove(rng.random_range(0..running.len()));
+                    done += 1;
+                }
+                _ => {}
+            }
+            let closed = pushed == total;
+            loop {
+                let free = Capacity {
+                    slots: NUM_WORKERS - running.len(),
+                    budget: CPU_BUDGET - running.iter().map(|t| t.cpu_cost).sum::<u32>(),
+                };
+                let before = policy.len();
+                let Some(next) = policy.pop(free, Duration::ZERO) else {
+                    assert!(
+                        !(closed && running.is_empty() && before > 0),
+                        "policy stalled with {before} jobs waiting and nothing running"
+                    );
+                    break;
+                };
+                assert!(free.fits(&next), "returned a job that does not fit");
+                assert_eq!(policy.len(), before - 1);
+                let last = match next.task.kind {
+                    TaskKind::Cpu => &mut last_cpu,
+                    TaskKind::Io => &mut last_io,
+                };
+                assert!(next.task.id > *last, "jobs of one kind left out of order");
+                *last = next.task.id;
+                running.push(next.task);
+            }
+        }
+        assert!(policy.is_empty());
+    }
+}
+
+#[test]
+fn policy_beats_baseline_on_a_mixed_burst() {
+    let burst = || {
+        let mut queue = VecDeque::new();
+        for group in 0..6 {
+            for k in 0..8 {
+                let kind = if k < 3 { TaskKind::Cpu } else { TaskKind::Io };
+                queue.push_back(job(group * 8 + k + 1, kind, 150));
+            }
+        }
+        Workload {
+            arrival_times: vec![Duration::ZERO; queue.len()],
+            tasks: queue,
+        }
+    };
+    let fifo = engine::run_workload(burst(), Baseline::default()).unwrap();
+    let ours = engine::run_workload(burst(), Solution::default()).unwrap();
+    assert_eq!(ours.counters.completed, 48);
+    assert!(ours.counters.peak_cpu <= CPU_BUDGET);
+    assert!(
+        ours.makespan() + Duration::from_millis(150) < fifo.makespan(),
+        "policy {:?} vs baseline {:?}",
+        ours.makespan(),
+        fifo.makespan()
+    );
+}
+
 #[test]
 #[ignore = "runs the full client workload twice"]
 fn compare_solution_with_baseline() {

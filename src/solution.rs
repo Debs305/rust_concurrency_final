@@ -104,12 +104,13 @@ impl Solution {
     }
 
     // how many workers and how much budget are free.
-    pub(crate) fn free_cap(c: &Counters) -> Capacity {
-        Capacity {
-            slots: NUM_WORKERS - c.workers_reserved,
-            budget: 100 - c.cpu_reserved,
-        }
+   pub(crate) fn free_cap(c: &Counters) -> Capacity {
+    assert!(c.cpu_reserved <= 100, "budget went over 100"); //fixed from feedback
+    Capacity {
+        slots: NUM_WORKERS - c.workers_reserved,
+        budget: 100 - c.cpu_reserved,
     }
+}
 
     // e = nothing waiting, z = producer is done.
     pub(crate) fn should_stop(_c: &Counters, e: bool, z: bool) -> bool {

@@ -441,7 +441,6 @@ fn policy_does_not_block_behind_a_cpu_job_that_does_not_fit() {
     assert_eq!(policy.len(), 11);
 }
 
-
 #[test]
 fn policy_holds_budget_for_waiting_cpu_jobs() {
     let mut policy = Solution::default();
@@ -542,6 +541,38 @@ fn policy_beats_baseline_on_a_mixed_burst() {
         ours.makespan(),
         fifo.makespan()
     );
+}
+
+
+/// Every one of the 8 workers takes a job when 8 jobs fit at once.
+/// Fails on the original code: one worker held the lock, so only 1-2 workers got jobs.
+#[test]
+fn all_eight_workers_take_a_job() {
+    let mut queue = VecDeque::new();
+    for id in 1..=8 {
+        queue.push_back(job(id, TaskKind::Io, 200));
+    }
+    let result = run_tasks(queue, Duration::ZERO);
+    let mut workers: Vec<usize> = result.tasks.iter().map(|r| r.worker_id).collect();
+    workers.sort();
+    workers.dedup();
+    assert_eq!(workers.len(), NUM_WORKERS, "workers used: {workers:?}");
+}
+
+/// Jobs that were dispatched but not started already use budget, so a third
+/// 35-unit job does not fit (the "3 x 35 = 105" example).
+/// Fails on the original code: free budget still showed 100.
+#[test]
+fn dispatched_jobs_count_against_free_budget() {
+    let mut counters = Counters::default();
+    Solution::on_dispatch(&mut counters, &job(1, TaskKind::Cpu, 10));
+    Solution::on_dispatch(&mut counters, &job(2, TaskKind::Cpu, 10));
+    let free = Solution::free_cap(&counters);
+    assert_eq!(free.budget, 30);
+    let third = waiting(job(3, TaskKind::Cpu, 10), 0);
+    assert!(!free.fits(&third), "a third 35-unit job must not fit");
+    assert!(free.fits(&waiting(job(4, TaskKind::Io, 10), 0)));
+    assert_eq!(counters.peak_cpu, 70, "peak is tracked at dispatch");
 }
 
 #[test]
